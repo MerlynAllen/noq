@@ -174,6 +174,8 @@ enum BbrState {
 /// equivalent to BBR.ack_phase states <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6>
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AckPhase {
+    /// equivalent to ACKS_INIT
+    Init,
     /// equivalent to ACKS_PROBE_STARTING
     ProbeStarting,
     /// equivalent to ACKS_PROBE_STOPPING
@@ -514,8 +516,8 @@ pub struct Bbr3 {
     /// equivalent to BBR.bw_probe_up_acks: volume of data in bytes that has been acknowledged
     /// during probe up state
     bw_probe_up_acks: u64,
-    /// equivalent to BBR.probe_up_cnt: count of the number of times we've grown the cwnd during
-    /// probe up state
+    /// equivalent to BBR.probe_up_cnt: bytes to acknowledge in probe up state for each SMSS of
+    /// growth of `inflight_longterm`
     probe_up_cnt: u64,
     /// equivalent to BBR.cycle_stamp: timestamp when we start probing down state
     cycle_stamp: Option<Instant>,
@@ -993,13 +995,18 @@ impl Bbr3 {
         if self.ack_phase == AckPhase::ProbeStarting && self.round_start {
             self.ack_phase = AckPhase::ProbeFeedback;
         }
-        if self.ack_phase == AckPhase::ProbeStopping
-            && self.round_start
-            && let BbrState::ProbeBw(_) = self.state
-            && let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
-        {
-            self.advance_max_bw_filter();
+        if self.ack_phase == AckPhase::ProbeStopping && self.round_start {
+            // End of the samples from the bw probing phase. Leaving ProbeStopping here makes the
+            // max bw filter advance once per ProbeBW cycle instead of once per round, as in Linux
+            // tcp_bbr.c and draft-ietf-ccwg-bbr PR #114.
+            self.bw_probe_samples = false;
+            self.ack_phase = AckPhase::Init;
+            if let BbrState::ProbeBw(_) = self.state
+                && let Some(rate_sample) = self.rs
+                && !rate_sample.is_app_limited
+            {
+                self.advance_max_bw_filter();
+            }
         }
         if !self.is_inflight_too_high() {
             if self.inflight_longterm == u64::MAX {
@@ -1100,6 +1107,10 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRProbeInflightLongtermUpward <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
+    ///
+    /// `inflight_longterm` grows in whole packets, as `inflight_hi` does in Linux `tcp_bbr.c`.
+    /// This lets the cwnd catch up between increments, so `maybe_go_down` sees the cwnd reach
+    /// `inflight_longterm` and PROBE_UP keeps probing while that bound limits the flow.
     fn probe_inflight_long_term_upward(&mut self) {
         if !self.is_cwnd_limited || self.cwnd < self.inflight_longterm {
             return;
@@ -1110,7 +1121,7 @@ impl Bbr3 {
         if self.bw_probe_up_acks >= self.probe_up_cnt && self.probe_up_cnt > 0 {
             let delta = self.bw_probe_up_acks / self.probe_up_cnt;
             self.bw_probe_up_acks -= delta * self.probe_up_cnt;
-            self.inflight_longterm += delta;
+            self.inflight_longterm += delta * self.smss;
         }
         if self.round_start {
             self.raise_inflight_long_term_slope();
@@ -1254,13 +1265,13 @@ impl Bbr3 {
 
     /// equivalent to BBRRaiseInflightLongtermSlope <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
     fn raise_inflight_long_term_slope(&mut self) {
-        let growth_this_round = self
-            .smss
+        // in packets
+        let growth_this_round = 1u64
             .checked_shl(self.bw_probe_up_rounds)
             .unwrap_or(u64::MAX);
         self.bw_probe_up_rounds =
             Ord::min(self.bw_probe_up_rounds + 1, MAX_LONG_TERM_PROBE_UP_ROUNDS);
-        self.probe_up_cnt = Ord::max(self.cwnd / growth_this_round, 1);
+        self.probe_up_cnt = Ord::max(self.cwnd / growth_this_round, self.smss);
     }
 
     /// equivalent to BBRHandleRestartFromIdle <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.4.1>
@@ -1742,7 +1753,10 @@ impl Bbr3 {
         if largest_packet_num_acked.is_some() {
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
+            }
+            // Clearing and renewing the marker are independent: an ACK that arrives while the
+            // sender is still app-limited renews the marker it may have just cleared.
+            if app_limited {
                 self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
             let round_count = self.round_count;
@@ -2121,6 +2135,48 @@ mod test {
         /// Convert a simulator-nanosecond offset into an `Instant`.
         fn at(&self, off_ns: u64) -> Instant {
             self.base + Duration::from_nanos(off_ns)
+        }
+
+        /// Send `count` packets at `now_ns` outside the link model, for scripted tests that
+        /// choose each ACK with [`Self::ack`].
+        fn send(&mut self, now_ns: u64, count: u64) {
+            for _ in 0..count {
+                let now = self.at(now_ns);
+                self.bbr
+                    .on_packet_sent(now, self.mss as u16, self.pn, SpaceKind::Data);
+                self.inflight += self.mss;
+                self.flight.push_back(SimPacket {
+                    pn: self.pn,
+                    send_ns: now_ns,
+                    ack_ns: now_ns,
+                });
+                self.pn += 1;
+            }
+        }
+
+        /// Deliver one ACK frame at `now_ns` covering `pns`, as the transport does: one `on_ack`
+        /// per packet, then `on_end_acks` with the post-ACK inflight.
+        fn ack(&mut self, now_ns: u64, pns: impl IntoIterator<Item = u64>, app_limited: bool) {
+            let now = self.at(now_ns);
+            let mut largest = None;
+            for pn in pns {
+                let i = self.flight.iter().position(|p| p.pn == pn).unwrap();
+                let p = self.flight.remove(i).unwrap();
+                self.inflight -= self.mss;
+                let sent = self.at(p.send_ns);
+                self.bbr.on_ack(
+                    now,
+                    sent,
+                    self.mss,
+                    pn,
+                    SpaceKind::Data,
+                    app_limited,
+                    &self.rtt_est,
+                );
+                largest = largest.max(Some(pn));
+            }
+            self.bbr
+                .on_end_acks(now, self.inflight, app_limited, largest, SpaceKind::Data);
         }
 
         /// Drive the send/ack loop for up to `max_iters` steps. On each step the
@@ -4045,6 +4101,147 @@ mod test {
         );
     }
 
+    /// Keepalives on an idle connection must not age out `BBR.max_bw`
+    /// (<https://github.com/n0-computer/noq/issues/852>).
+    ///
+    /// Drives a flow to PROBE_BW with `full_bw_reached`, drains it, then sends one keepalive
+    /// per second for five minutes. Idleness reaches the controller only through `on_end_acks`
+    /// (`app_limited = true` on each keepalive's ACK), as in `Connection`. The ACK that
+    /// delivers past `C.app_limited` clears the marker, and since the sender is still idle the
+    /// same ACK must renew it. Otherwise every other keepalive is sampled as not app-limited
+    /// and the keepalive rate replaces the learned bandwidth.
+    #[test]
+    fn idle_keepalives_keep_max_bw() {
+        /// packet size in bytes
+        const MSS: u64 = 1200;
+        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
+        const BW: f64 = 12_500_000.0;
+        /// simulated propagation round-trip time (50ms)
+        const RTT_NS: u64 = 50_000_000;
+        /// gap between keepalives (1 s)
+        const KEEPALIVE_NS: u64 = 1_000_000_000;
+        /// five minutes of keepalives
+        const KEEPALIVES: u64 = 300;
+
+        let mut sim = Sim::new(Bbr3Config::default(), MSS, BW, RTT_NS);
+        sim.run(
+            2_000_000,
+            |_bbr| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                if bbr.full_bw_reached && matches!(bbr.state, BbrState::ProbeBw(_)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+
+        // The application stops: ack what is still in flight, sending nothing new.
+        let mut now_ns = sim.now_ns;
+        while let Some(p) = sim.flight.front() {
+            let (pn, ack_ns) = (p.pn, p.ack_ns);
+            now_ns = now_ns.max(ack_ns);
+            sim.ack(now_ns, [pn], false);
+        }
+        assert_eq!(sim.bbr.inflight, 0, "flow should be fully drained");
+        let max_bw_before = sim.bbr.max_bw;
+        assert!(max_bw_before > 0.0);
+
+        let mut non_app_limited_samples = 0u64;
+        for i in 0..KEEPALIVES {
+            now_ns += KEEPALIVE_NS;
+            let pn = sim.pn;
+            sim.send(now_ns, 1);
+            sim.ack(now_ns + RTT_NS, [pn], true);
+            // The first keepalive goes out before any ACK has reported the connection idle.
+            if i > 0 && sim.bbr.rs.is_some_and(|rs| !rs.is_app_limited) {
+                non_app_limited_samples += 1;
+            }
+        }
+
+        assert!(
+            sim.bbr.max_bw >= 0.9 * max_bw_before,
+            "max_bw aged out during idle keepalives: {} B/s before, {} B/s after",
+            max_bw_before,
+            sim.bbr.max_bw
+        );
+        assert_eq!(
+            non_app_limited_samples, 0,
+            "keepalive samples on an idle connection must be app-limited"
+        );
+    }
+
+    /// The max bw filter window advances once per PROBE_BW cycle, not once per round.
+    ///
+    /// equivalent to BBRAdaptLongTermModel with the `ACKS_INIT` reset of
+    /// <https://github.com/ietf-wg-ccwg/draft-ietf-ccwg-bbr/pull/114>, as in Linux `tcp_bbr.c`.
+    ///
+    /// Runs a cwnd-limited flow from the start of one ProbeBW_DOWN to the next ProbeBW_REFILL.
+    /// The DOWN/CRUISE phase lasts many rounds, but `cycle_count` must advance at most once in
+    /// it, plus once for each PROBE_RTT exit. Without the reset `ack_phase` stays `ProbeStopping`,
+    /// so every round start advances the window and `max_bw` only remembers the last two
+    /// rounds.
+    #[test]
+    fn max_bw_filter_advances_once_per_probe_bw_cycle() {
+        /// packet size in bytes
+        const MSS: u64 = 1200;
+        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
+        const BW: f64 = 12_500_000.0;
+        /// simulated propagation round-trip time (50ms)
+        const RTT_NS: u64 = 50_000_000;
+
+        let mut sim = Sim::new(Bbr3Config::default(), MSS, BW, RTT_NS);
+        sim.run(
+            2_000_000,
+            |_bbr| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                if bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Down) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        let cycle_count_at_down = sim.bbr.cycle_count;
+
+        let rounds = Cell::new(0u64);
+        // Leaving PROBE_RTT also ends a probe phase and may advance the window once.
+        let probe_rtts = Cell::new(0u64);
+        let in_probe_rtt = Cell::new(false);
+        sim.run(
+            2_000_000,
+            |_bbr| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                if bbr.round_start {
+                    rounds.set(rounds.get() + 1);
+                }
+                let probe_rtt = bbr.state == BbrState::ProbeRtt;
+                if probe_rtt && !in_probe_rtt.get() {
+                    probe_rtts.set(probe_rtts.get() + 1);
+                }
+                in_probe_rtt.set(probe_rtt);
+                if bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Refill) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+
+        assert!(
+            rounds.get() > 3,
+            "DOWN/CRUISE should last several rounds, got {}",
+            rounds.get()
+        );
+        assert!(
+            sim.bbr.cycle_count - cycle_count_at_down <= 1 + probe_rtts.get(),
+            "max bw filter advanced {} times in {} rounds of one PROBE_BW cycle ({} PROBE_RTT)",
+            sim.bbr.cycle_count - cycle_count_at_down,
+            rounds.get(),
+            probe_rtts.get()
+        );
+    }
+
     /// A.12: Achieving expected STARTUP bandwidth on a link with ACK aggregation.
     /// equivalent to BBRUpdateACKAggregation / BBRUpdateMaxInflight:
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.9>
@@ -4884,11 +5081,11 @@ mod test {
     /// it rediscovers a much larger BDP in O(log(BDP)) round trips rather than linearly.
     ///
     /// The step doubling comes from `raise_inflight_long_term_slope`, called once per round-start
-    /// while probing up: `growth_this_round = SMSS << bw_probe_up_rounds` and `bw_probe_up_rounds`
-    /// increments each round, so the unit of growth doubles every round. `probe_up_cnt` (bytes to
-    /// ack per +1 byte of `inflight_longterm`) is set to `cwnd / growth_this_round`, so over one
-    /// round (~cwnd bytes acked) `inflight_longterm` climbs by ~`growth_this_round`, a per-round
-    /// increment that doubles each round.
+    /// while probing up: `growth_this_round = 1 << bw_probe_up_rounds` packets and
+    /// `bw_probe_up_rounds` increments each round, so the unit of growth doubles every round.
+    /// `probe_up_cnt` (bytes to ack per +1 SMSS of `inflight_longterm`) is set to
+    /// `cwnd / growth_this_round`, so over one round (~cwnd bytes acked) `inflight_longterm`
+    /// climbs by ~`growth_this_round` packets, a per-round increment that doubles each round.
     ///
     /// The growth path only engages when the flow is genuinely cwnd-limited. That signal is
     /// spec-defined as connection-provided (`C.is_cwnd_limited`), so the harness reports it exactly
